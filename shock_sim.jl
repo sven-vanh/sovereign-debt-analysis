@@ -8,9 +8,9 @@ output_dir = "shock_output"
 mkpath(output_dir)
 
 # Toggle shocks here
-ENABLE_RETIREMENT_SHOCK = true
+ENABLE_RETIREMENT_SHOCK = false
 ENABLE_GROWTH_SHOCK = false
-ENABLE_TAX_SHOCK = false
+ENABLE_TAX_SHOCK = true
 
 n_sims = 32
 T = round(Int, 2060-2024) * 4
@@ -269,28 +269,67 @@ final_plot = plot(eco_plots..., fiscal_plots..., layout=(3, 2), size=(1000, 1000
 savefig(final_plot, joinpath(output_dir, "shock_analysis_fiscal.png"))
 
 # Export Comparison to CSV
-real_gdp_base_smooth = rolling_average_vec(get_stats_from_dv(dv_base, :real_gdp, n_sims)[1], ROLLING_WINDOW)
-real_gdp_shock_smooth = rolling_average_vec(get_stats_from_dv(dv_shock, :real_gdp, n_sims)[1], ROLLING_WINDOW)
+Z95 = 1.96
+
+real_gdp_base_smooth = rolling_average_matrix(getproperty(dv_base, :real_gdp), ROLLING_WINDOW)
+real_gdp_shock_smooth = rolling_average_matrix(getproperty(dv_shock, :real_gdp), ROLLING_WINDOW)
+m_real_gdp_base, se_real_gdp_base = get_stats_from_matrix(real_gdp_base_smooth, n_sims)
+m_real_gdp_shock, se_real_gdp_shock = get_stats_from_matrix(real_gdp_shock_smooth, n_sims)
 
 # Align to the primary-balance timeline (which excludes t=0 before smoothing)
 csv_year = years_pb_smoothed
-csv_base_real_gdp = real_gdp_base_smooth[2:end]
-csv_shock_real_gdp = real_gdp_shock_smooth[2:end]
+csv_base_real_gdp = m_real_gdp_base[2:end]
+csv_shock_real_gdp = m_real_gdp_shock[2:end]
+csv_base_real_gdp_ci95_lower = (m_real_gdp_base .- Z95 .* se_real_gdp_base)[2:end]
+csv_base_real_gdp_ci95_upper = (m_real_gdp_base .+ Z95 .* se_real_gdp_base)[2:end]
+csv_shock_real_gdp_ci95_lower = (m_real_gdp_shock .- Z95 .* se_real_gdp_shock)[2:end]
+csv_shock_real_gdp_ci95_upper = (m_real_gdp_shock .+ Z95 .* se_real_gdp_shock)[2:end]
+
 csv_base_inflation = m_infl_base[2:end]
 csv_shock_inflation = m_infl_shock[2:end]
+csv_base_inflation_ci95_lower = (m_infl_base .- Z95 .* se_infl_base)[2:end]
+csv_base_inflation_ci95_upper = (m_infl_base .+ Z95 .* se_infl_base)[2:end]
+csv_shock_inflation_ci95_lower = (m_infl_shock .- Z95 .* se_infl_shock)[2:end]
+csv_shock_inflation_ci95_upper = (m_infl_shock .+ Z95 .* se_infl_shock)[2:end]
+
 csv_base_debt_to_gdp = m_d_base[2:end]
 csv_shock_debt_to_gdp = m_d_shock[2:end]
+csv_base_debt_to_gdp_ci95_lower = (m_d_base .- Z95 .* se_d_base)[2:end]
+csv_base_debt_to_gdp_ci95_upper = (m_d_base .+ Z95 .* se_d_base)[2:end]
+csv_shock_debt_to_gdp_ci95_lower = (m_d_shock .- Z95 .* se_d_shock)[2:end]
+csv_shock_debt_to_gdp_ci95_upper = (m_d_shock .+ Z95 .* se_d_shock)[2:end]
+
+csv_base_primary_balance_ci95_lower = m_pb_base .- Z95 .* se_pb_base
+csv_base_primary_balance_ci95_upper = m_pb_base .+ Z95 .* se_pb_base
+csv_shock_primary_balance_ci95_lower = m_pb_shock .- Z95 .* se_pb_shock
+csv_shock_primary_balance_ci95_upper = m_pb_shock .+ Z95 .* se_pb_shock
 
 comparison_df = DataFrame(
     year = csv_year,
     base_real_gdp = csv_base_real_gdp,
+    base_real_gdp_ci95_lower = csv_base_real_gdp_ci95_lower,
+    base_real_gdp_ci95_upper = csv_base_real_gdp_ci95_upper,
     shock_real_gdp = csv_shock_real_gdp,
+    shock_real_gdp_ci95_lower = csv_shock_real_gdp_ci95_lower,
+    shock_real_gdp_ci95_upper = csv_shock_real_gdp_ci95_upper,
     base_inflation = csv_base_inflation,
+    base_inflation_ci95_lower = csv_base_inflation_ci95_lower,
+    base_inflation_ci95_upper = csv_base_inflation_ci95_upper,
     shock_inflation = csv_shock_inflation,
+    shock_inflation_ci95_lower = csv_shock_inflation_ci95_lower,
+    shock_inflation_ci95_upper = csv_shock_inflation_ci95_upper,
     base_debt_to_gdp = csv_base_debt_to_gdp,
+    base_debt_to_gdp_ci95_lower = csv_base_debt_to_gdp_ci95_lower,
+    base_debt_to_gdp_ci95_upper = csv_base_debt_to_gdp_ci95_upper,
     shock_debt_to_gdp = csv_shock_debt_to_gdp,
+    shock_debt_to_gdp_ci95_lower = csv_shock_debt_to_gdp_ci95_lower,
+    shock_debt_to_gdp_ci95_upper = csv_shock_debt_to_gdp_ci95_upper,
     base_primary_balance = m_pb_base,
-    shock_primary_balance = m_pb_shock
+    base_primary_balance_ci95_lower = csv_base_primary_balance_ci95_lower,
+    base_primary_balance_ci95_upper = csv_base_primary_balance_ci95_upper,
+    shock_primary_balance = m_pb_shock,
+    shock_primary_balance_ci95_lower = csv_shock_primary_balance_ci95_lower,
+    shock_primary_balance_ci95_upper = csv_shock_primary_balance_ci95_upper
 )
 CSV.write(joinpath(output_dir, "shock_summary.csv"), comparison_df)
 

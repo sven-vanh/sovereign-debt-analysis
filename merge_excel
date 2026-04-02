@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Merge CSV outputs in `shock_output` into one Excel workbook.
+
+Usage:
+  ./merge_excel
+  ./merge_excel --input-dir shock_output --output-file shock_output/shock_outputs.xlsx
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+
+RUN_FILE_RE = re.compile(
+    r"^(?:(?P<intervention>[A-Za-z0-9\-]+)_)?run_(?P<run>\d+)_(?P<kind>.+)\.csv$"
+)
+SUMMARY_RE = re.compile(r"^(?P<intervention>.+)_shock_summary\.csv$")
+
+
+def clean_sheet_name(name: str) -> str:
+    # Excel sheet constraints: max 31 chars, no: []:*?/\\
+    cleaned = re.sub(r"[\[\]\:\*\?/\\]", "_", name).strip()
+    return (cleaned or "Sheet")[0:31]
+
+
+def detect_intervention(csv_path: Path) -> str:
+    fname = csv_path.name
+
+    m = RUN_FILE_RE.match(fname)
+    if m:
+        return (m.group("intervention") or "baseline").lower()
+
+    m = SUMMARY_RE.match(fname)
+    if m:
+        return m.group("intervention").lower()
+
+    if fname == "shock_summary.csv":
+        return "baseline"
+
+    # Fallback: use first token before underscore, else file stem
+    stem = csv_path.stem.lower()
+    return stem.split("_")[0] if "_" in stem else stem
+
+
+def load_and_tag(csv_path: Path) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    fname = csv_path.name
+
+    m = RUN_FILE_RE.match(fname)
+    if m:
+        df.insert(0, "run", int(m.group("run")))
+        df.insert(1, "output_kind", m.group("kind"))
+    return df
+
+
+def parse_run_metadata(csv_path: Path) -> Optional[Tuple[int, str]]:
+    m = RUN_FILE_RE.match(csv_path.name)
+    if not m:
+        return None
+    return int(m.group("run")), m.group("kind")
+
+
+def compute_ci95_summary(run_tables: List[Tuple[int, str, pd.DataFrame]]) -> Optional[pd.DataFrame]:
+    if not run_tables:
+        return None
+
+    summaries: List[pd.DataFrame] = []
+    kinds = sorted({kind for _, kind, _ in run_tables})
+    z = 1.96
+
+    for kind in kinds:
+        kind_tables = [df.copy() for _, k, df in run_tables if k == kind]
+        if not kind_tables:
+            continue
+
+        min_len = min(len(df) for df in kind_tables)
+        kind_tables = [df.iloc[:min_len].reset_index(drop=True) for df in kind_tables]
+
+        id_candidates = ["year", "t", "time", "quarter", "date"]
+        id_cols = [c for c in id_candidates if c in kind_tables[0].columns]
+
+        numeric_cols = kind_tables[0].select_dtypes(include=["number"]).columns.tolist()
+        value_cols = [c for c in numeric_cols if c not in id_cols]
+        if not value_cols:
+            continue
+
+        values = np.stack([df[value_cols].to_numpy() for df in kind_tables], axis=0)
+        means = values.mean(axis=0)
+        if len(kind_tables) > 1:
+            ses = values.std(axis=0, ddof=1) / np.sqrt(len(kind_tables))
+        else:
+            ses = np.zeros_like(means)
+
+        lower = means - z * ses
+        upper = means + z * ses
+
+        out = pd.DataFrame()
+        out["output_kind"] = [kind] * min_len
+        for c in id_cols:
+            out[c] = kind_tables[0][c].values
+
+        for j, col in enumerate(value_cols):
+            out[f"{col}_mean"] = means[:, j]
+            out[f"{col}_ci95_lower"] = lower[:, j]
+            out[f"{col}_ci95_upper"] = upper[:, j]
+
+        summaries.append(out)
+
+    if not summaries:
+        return None
+    return pd.concat(summaries, ignore_index=True, sort=False)
+
+
+def merge_to_workbook(input_dir: Path, output_file: Path) -> None:
+    csv_files = sorted(input_dir.glob("*.csv"))
+    if not csv_files:
+        raise FileNotFoundError(f"No CSV files found in: {input_dir}")
+
+    grouped: Dict[str, List[pd.DataFrame]] = {}
+    grouped_runs: Dict[str, List[Tuple[int, str, pd.DataFrame]]] = {}
+    for csv_file in csv_files:
+        intervention = detect_intervention(csv_file)
+        grouped.setdefault(intervention, []).append(load_and_tag(csv_file))
+
+        run_meta = parse_run_metadata(csv_file)
+        if run_meta is not None:
+            run_id, kind = run_meta
+            grouped_runs.setdefault(intervention, []).append((run_id, kind, pd.read_csv(csv_file)))
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+        written_sheets: List[str] = []
+        for intervention in sorted(grouped.keys()):
+            merged = pd.concat(grouped[intervention], ignore_index=True, sort=False)
+            sheet = clean_sheet_name(intervention)
+            merged.to_excel(writer, sheet_name=sheet, index=False)
+            written_sheets.append(sheet)
+
+            ci95_summary = compute_ci95_summary(grouped_runs.get(intervention, []))
+            if ci95_summary is not None:
+                ci_sheet = clean_sheet_name(f"{intervention}_ci95")
+                ci95_summary.to_excel(writer, sheet_name=ci_sheet, index=False)
+                written_sheets.append(ci_sheet)
+
+    print(f"Created workbook: {output_file}")
+    print("Worksheets:", ", ".join(written_sheets))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Merge all shock_output CSV files into one Excel workbook with one worksheet per intervention."
+    )
+    parser.add_argument(
+        "--input-dir",
+        default="shock_output",
+        help="Directory containing CSV files (default: shock_output)",
+    )
+    parser.add_argument(
+        "--output-file",
+        default="shock_output/shock_outputs.xlsx",
+        help="Output Excel workbook path (default: shock_output/shock_outputs.xlsx)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    merge_to_workbook(Path(args.input_dir), Path(args.output_file))
+
+
+if __name__ == "__main__":
+    main()
